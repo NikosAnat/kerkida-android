@@ -9,17 +9,29 @@ import java.security.MessageDigest
 class ResponseCache(
     private val directory: File,
     private val maxDiskBytes: Long = 16L * 1024 * 1024,
+    private val maxMemoryChars: Long = 4L * 1024 * 1024,
 ) {
     data class Entry(val body: String, val savedAtMs: Long)
 
-    private val memory = object : LinkedHashMap<String, Entry>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>) = size > MAX_MEMORY_ENTRIES
-    }
+    /** Most recently used last. Bounded by the size of the answers, not their number: a day with
+     *  every sport chosen needs well over a hundred small ones, and they should all stay in memory. */
+    private val memory = LinkedHashMap<String, Entry>(256, 0.75f, true)
+    private var memoryChars = 0L
 
     private fun remembered(key: String): Entry? = synchronized(memory) { memory[key] }
 
     private fun remember(key: String, entry: Entry) {
-        synchronized(memory) { memory[key] = entry }
+        synchronized(memory) {
+            memory.put(key, entry)?.let { memoryChars -= it.body.length }
+            memoryChars += entry.body.length
+            val oldest = memory.entries.iterator()
+            while (memoryChars > maxMemoryChars && memory.size > 1 && oldest.hasNext()) {
+                val eldest = oldest.next()
+                if (eldest.key == key) continue
+                memoryChars -= eldest.value.body.length
+                oldest.remove()
+            }
+        }
     }
 
     suspend fun get(key: String): Entry? {
@@ -66,9 +78,5 @@ class ResponseCache(
     private fun fileFor(key: String): File {
         val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray())
         return File(directory, digest.joinToString("") { "%02x".format(it) })
-    }
-
-    private companion object {
-        const val MAX_MEMORY_ENTRIES = 48
     }
 }

@@ -14,8 +14,8 @@ android {
         applicationId = "app.kerkida"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
         // The map's engine is native code. Phones and the emulator use these; old 32-bit x86 is left out to save space.
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
     }

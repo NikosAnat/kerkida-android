@@ -22,6 +22,7 @@ import app.kerkida.data.model.Sport
 import app.kerkida.data.model.Standings
 import app.kerkida.data.model.Team
 import app.kerkida.data.model.TeamMatches
+import app.kerkida.data.model.isOver
 import app.kerkida.data.net.CachedHttpClient
 import app.kerkida.data.net.Fetched
 import app.kerkida.tv.TeamDirectory
@@ -111,20 +112,39 @@ class EspnProvider(
         }
     }
 
+    private fun boardUrl(leagueId: String, day: LocalDate) = site("$leagueId/scoreboard?dates=${day.format(DAY)}")
+
+    /** ESPN's days do not start at local midnight, so a local day spans two of them. */
+    private fun boardDays(date: LocalDate) = listOf(date.minusDays(1), date)
+
+    private fun gamesOn(date: LocalDate, boards: List<Fetched>, leagueId: String) =
+        boards.flatMap { parseBoard(it, leagueId) }.filter { it.kickoff?.atZone(zone())?.toLocalDate() == date }
+
+    /**
+     * Today's list also reads ESPN's previous day, which nearly always holds only games that are over.
+     * That board is read again often only while it still has one of today's games to finish or to start.
+     */
+    private suspend fun edgeIsQuiet(url: String, leagueId: String, date: LocalDate): Boolean {
+        val saved = http.peek(url) ?: return false
+        return runCatching { gamesOn(date, listOf(saved), leagueId).all { it.status.isOver } }.getOrDefault(false)
+    }
+
     override fun matchDay(date: LocalDate, priorityLeagueIds: List<String>, refresh: Boolean): Flow<MatchDay> = flow {
         val chosen = footballLeagues().map { it.id }
         val leagueIds = (priorityLeagueIds.filter { it in chosen } + chosen).distinct()
         val ttl = dayTtl(date)
-        val found = LinkedHashMap<String, Match>()
+        val isToday = date == LocalDate.now(zone())
+        val byLeague = LinkedHashMap<String, List<Match>>()
+        val savedAt = HashMap<String, Instant>()
         var loaded = 0
         var failed = 0
         var stale = false
         var firstError: DataException? = null
-        var oldest: Instant? = null
 
         fun snapshot() = MatchDay(
-            matches = found.values.sortedWith(compareBy({ it.kickoff ?: Instant.MAX }, { it.home.name })),
-            fetchedAt = oldest ?: clock(),
+            matches = byLeague.values.flatten().distinctBy { it.id }
+                .sortedWith(compareBy({ it.kickoff ?: Instant.MAX }, { it.home.name })),
+            fetchedAt = savedAt.values.minOrNull() ?: clock(),
             loadedSources = loaded,
             totalSources = leagueIds.size,
             failedSources = failed,
@@ -133,21 +153,39 @@ class EspnProvider(
         )
 
         if (leagueIds.isEmpty()) emit(snapshot())
+
+        // The saved lists first, so the screen fills at once. The progress line stays on until each is fresh.
+        if (!refresh && leagueIds.isNotEmpty()) {
+            leagueIds.forEach { leagueId ->
+                val saved = boardDays(date).map { http.peek(boardUrl(leagueId, it)) }
+                if (saved.all { it != null }) {
+                    runCatching { gamesOn(date, saved.filterNotNull(), leagueId) }.getOrNull()?.let { games ->
+                        byLeague[leagueId] = games
+                        savedAt[leagueId] = saved.filterNotNull().minOf { it.instant() }
+                    }
+                }
+            }
+            if (byLeague.isNotEmpty()) emit(snapshot())
+        }
+
         // Leagues load side by side. The client's rate limiter still spaces out the actual requests.
         val gate = Semaphore(PARALLEL_LEAGUES)
         channelFlow {
             leagueIds.forEach { leagueId ->
                 launch {
                     send(
-                        gate.withPermit {
+                        leagueId to gate.withPermit {
                             try {
-                                // ESPN's days do not start at local midnight, so a local day spans two of them.
-                                val boards = listOf(date.minusDays(1), date).map { day ->
-                                    http.get(site("$leagueId/scoreboard?dates=${day.format(DAY)}"), ttl, refresh)
+                                val boards = boardDays(date).map { day ->
+                                    val url = boardUrl(leagueId, day)
+                                    if (isToday && day != date && edgeIsQuiet(url, leagueId, date)) {
+                                        http.get(url, TTL_QUIET_EDGE, refresh = false)
+                                    } else {
+                                        http.get(url, ttl, refresh)
+                                    }
                                 }
                                 LeagueBoard(
-                                    matches = boards.flatMap { parseBoard(it, leagueId) }
-                                        .filter { it.kickoff?.atZone(zone())?.toLocalDate() == date },
+                                    matches = gamesOn(date, boards, leagueId),
                                     isStale = boards.any { it.isStale },
                                     oldest = boards.minOf { it.instant() },
                                 )
@@ -158,14 +196,15 @@ class EspnProvider(
                     )
                 }
             }
-        }.collect { board ->
+        }.collect { (leagueId, board) ->
             if (board.error != null) {
                 failed++
                 firstError = firstError ?: board.error
+                if (leagueId in byLeague) stale = true // the saved list stays on screen, marked as old
             } else {
-                board.matches.forEach { found[it.id] = it }
+                byLeague[leagueId] = board.matches
                 stale = stale || board.isStale
-                board.oldest?.let { time -> oldest = oldest?.let { minOf(it, time) } ?: time }
+                board.oldest?.let { savedAt[leagueId] = it }
                 loaded++
             }
             emit(snapshot())
@@ -422,6 +461,7 @@ class EspnProvider(
         private const val PARALLEL_LEAGUES = 6
         private const val TTL_TODAY = 25_000L
         private const val TTL_MATCH = 25_000L
+        private const val TTL_QUIET_EDGE = 1_800_000L
         private const val TTL_PAST = 3_600_000L
         private const val TTL_FUTURE = 900_000L
         private const val TTL_LEAGUE = 600_000L

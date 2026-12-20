@@ -1,5 +1,6 @@
 package app.kerkida.data.greek
 
+import kotlinx.coroutines.async
 import android.content.Context
 import app.kerkida.data.DataException
 import app.kerkida.data.LeagueCatalog
@@ -573,12 +574,18 @@ class GreekLowerProvider(
             isStale = day.isStale || stale,
         )
         var last: MatchDay? = null
-        base.matchDay(date, priorityLeagueIds, refresh).collect {
-            last = it
-            emit(merged(it, done = false))
+        // The Greek sources load at the same time as the main one, not after it. Their games join the list
+        // as soon as they are in, and the last list counts them as done.
+        coroutineScope {
+            val lower = async { source.updateDay(ids, refresh) }
+            val nearbyLoad = async { local.load(nearby, refresh) }
+            base.matchDay(date, priorityLeagueIds, refresh).collect {
+                last = it
+                emit(merged(it, done = false))
+            }
+            val stale = lower.await() or nearbyLoad.await()
+            last?.let { emit(merged(it, done = true, stale = stale)) }
         }
-        val stale = source.updateDay(ids, refresh) or local.load(nearby, refresh)
-        last?.let { emit(merged(it, done = true, stale = stale)) }
     }
 
     override suspend fun matchDetails(matchId: String, refresh: Boolean): Sourced<MatchDetails> {

@@ -22,6 +22,7 @@ import app.kerkida.data.model.Standings
 import app.kerkida.data.model.Team
 import app.kerkida.data.model.TeamMatches
 import app.kerkida.data.model.TeamRef
+import app.kerkida.data.model.isOver
 import app.kerkida.data.net.CachedHttpClient
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
@@ -322,17 +323,51 @@ class MultiSportSource(
 
     private fun euroPrefix(id: String) = if (id.endsWith("euroleague")) "E" else "U"
 
-    private suspend fun euroGames(league: SportLeague, on: LocalDate, ttlMs: Long, refresh: Boolean): List<Match> {
+    private fun euroUrl(league: SportLeague, on: LocalDate): String {
         val prefix = euroPrefix(league.ref.id)
-        val url = "$EURO/v2/competitions/$prefix/seasons/${seasonCode(prefix, on)}/games"
-        val root = EspnParsing.root(http.get(url, ttlMs, refresh).body)
+        return "$EURO/v2/competitions/$prefix/seasons/${seasonCode(prefix, on)}/games"
+    }
+
+    private suspend fun euroGames(league: SportLeague, on: LocalDate, ttlMs: Long, refresh: Boolean): List<Match> =
+        euroParse(league, http.get(euroUrl(league, on), ttlMs, refresh).body)
+
+    private fun euroParse(league: SportLeague, body: String): List<Match> {
+        val root = EspnParsing.root(body)
         val now = clock()
         return root["data"].list().mapNotNull { it.obj()?.let { game -> MultiSportParsing.euroGame(game, league.ref, now) } }
     }
 
-    private suspend fun board(league: SportLeague, day: LocalDate, ttlMs: Long, refresh: Boolean): List<Match> {
-        val url = "$SITE/${league.ref.id}/scoreboard?dates=${day.format(DAY)}"
-        val root = EspnParsing.root(http.get(url, ttlMs, refresh).body)
+    private fun boardUrl(league: SportLeague, day: LocalDate) = "$SITE/${league.ref.id}/scoreboard?dates=${day.format(DAY)}"
+
+    private suspend fun board(league: SportLeague, day: LocalDate, ttlMs: Long, refresh: Boolean): List<Match> =
+        boardParse(league, http.get(boardUrl(league, day), ttlMs, refresh).body)
+
+    /** A local evening can fall on the feed's next day, and a local night on its previous one, so three are read. */
+    private fun boardDays(date: LocalDate) = listOf(date.minusDays(1), date, date.plusDays(1))
+
+    private fun onDate(games: List<Match>, date: LocalDate) = games.filter { it.kickoff?.atZone(zone())?.toLocalDate() == date }
+
+    /** The saved games of a day, without the network; null unless every part is saved. */
+    private suspend fun savedDay(league: SportLeague, date: LocalDate): List<Match>? = runCatching {
+        if (league.kind == FeedKind.EUROLEAGUE) {
+            http.peek(euroUrl(league, date))?.let { onDate(euroParse(league, it.body), date) }
+        } else {
+            val boards = boardDays(date).map { http.peek(boardUrl(league, it)) ?: return@runCatching null }
+            onDate(boards.flatMap { boardParse(league, it.body) }, date)
+        }
+    }.getOrNull()
+
+    /** Today's neighbouring feed days are read again often only while they still hold one of today's games to come. */
+    private suspend fun edgeBoard(league: SportLeague, day: LocalDate, date: LocalDate, refresh: Boolean): List<Match> {
+        val url = boardUrl(league, day)
+        val quiet = date == LocalDate.now(zone()) && day != date && http.peek(url)?.let { saved ->
+            runCatching { onDate(boardParse(league, saved.body), date).all { it.status.isOver } }.getOrDefault(false)
+        } == true
+        return if (quiet) boardParse(league, http.get(url, TTL_QUIET_EDGE, false).body) else board(league, day, ttl(date), refresh)
+    }
+
+    private fun boardParse(league: SportLeague, body: String): List<Match> {
+        val root = EspnParsing.root(body)
         val events = root["events"].list().mapNotNull { it.obj() }
         return when (league.kind) {
             FeedKind.TEAMS -> events.mapNotNull { MultiSportParsing.teamGame(it, league.ref) }
@@ -379,21 +414,29 @@ class MultiSportSource(
             firstError = firstError,
         )
         if (chosen.isEmpty()) emit(snapshot())
+        // The saved games first, so the screen fills at once; each league is replaced when its fresh copy arrives.
+        val byLeague = LinkedHashMap<String, List<Match>>()
+        if (!refresh) {
+            chosen.forEach { league -> savedDay(league, date)?.let { byLeague[league.ref.id] = it } }
+            if (byLeague.isNotEmpty()) {
+                byLeague.values.flatten().forEach { found[it.id] = it }
+                emit(snapshot())
+            }
+        }
         // Leagues load side by side. The client's rate limiter still spaces out the actual requests.
         val gate = Semaphore(PARALLEL_LEAGUES)
-        channelFlow<Result<List<Match>>> {
+        channelFlow<Pair<String, Result<List<Match>>>> {
             chosen.forEach { league ->
                 launch {
                     send(
-                        gate.withPermit {
+                        league.ref.id to gate.withPermit {
                             try {
                                 val games = if (league.kind == FeedKind.EUROLEAGUE) {
                                     euroGames(league, date, ttl(date), refresh)
                                 } else {
-                                    // A local evening can fall on the feed's next day, so both are read.
-                                    listOf(date.minusDays(1), date, date.plusDays(1)).flatMap { board(league, it, ttl(date), refresh) }
+                                    boardDays(date).flatMap { edgeBoard(league, it, date, refresh) }
                                 }
-                                Result.success(games.filter { it.kickoff?.atZone(zone())?.toLocalDate() == date })
+                                Result.success(onDate(games, date))
                             } catch (error: DataException) {
                                 Result.failure(error)
                             }
@@ -401,8 +444,9 @@ class MultiSportSource(
                     )
                 }
             }
-        }.collect { result ->
+        }.collect { (leagueId, result) ->
             result.onSuccess { games ->
+                byLeague.remove(leagueId)?.forEach { found.remove(it.id) }
                 games.forEach {
                     found[it.id] = it
                     seen[it.id] = it
@@ -587,6 +631,7 @@ class MultiSportSource(
         const val STANDINGS = "https://site.api.espn.com/apis/v2/sports"
         const val EURO = "https://api-live.euroleague.net"
         const val TTL_TODAY = 25_000L
+        const val TTL_QUIET_EDGE = 1_800_000L
         const val TTL_PAST = 3_600_000L
         const val TTL_FUTURE = 900_000L
         const val TTL_STANDINGS = 600_000L

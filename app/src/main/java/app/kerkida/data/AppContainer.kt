@@ -74,7 +74,8 @@ class AppContainer(context: Context) {
     private val espnClient = CachedHttpClient(
         http = openHttp,
         cache = ResponseCache(File(appContext.cacheDir, "kerkida-espn")),
-        limiter = RateLimiter(minGapMs = 150, maxPerMinute = 120),
+        // A screen opening sends its requests together (six at a time); after that the steady pace applies.
+        limiter = RateLimiter(minGapMs = 150, maxPerMinute = 120, burst = 30),
     )
 
     private val fplClient = CachedHttpClient(

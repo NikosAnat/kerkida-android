@@ -7,6 +7,9 @@ enum class MatchStatus { SCHEDULED, LIVE, HALF_TIME, FINISHED, POSTPONED, CANCEL
 
 val MatchStatus.isInPlay: Boolean get() = this == MatchStatus.LIVE || this == MatchStatus.HALF_TIME
 
+/** Nothing more will happen to the score today. */
+val MatchStatus.isOver: Boolean get() = this == MatchStatus.FINISHED || this == MatchStatus.POSTPONED || this == MatchStatus.CANCELLED
+
 data class TeamRef(
     val id: String,
     val name: String,
